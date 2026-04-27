@@ -3,16 +3,13 @@ from typing import List, Dict, Optional
 import json, math
 
 # ── Black-Scholes calibration ──────────────────────────────────────────────
-# σ = 0.01251 per √sim-day, fitted to historical data (days 0-2, TTE 8-6d)
-# Round 3 starts at TTE=5 sim-days; each sim-day = 1_000_000 timestamp units
-SIGMA   = 0.01251
-T_START = 5.0
+# Round 4: TTE = 7 sim-days at open. σ = 0.0125 calibrated from R4 implied
+# vols (ATM strikes). Passive-only quotes prevent buying at overpriced T=7.
+SIGMA   = 0.0125
+T_START = 7.0
 T_DECAY = 1.0e-6
 
-# ── Position limits (from official Round 3 spec) ───────────────────────────
 LIMITS: Dict[str, int] = {
-    "INTARIAN_PEPPER_ROOT": 80,
-    "ASH_COATED_OSMIUM":    80,
     "HYDROGEL_PACK":       200,
     "VELVETFRUIT_EXTRACT": 200,
     "VEV_4000": 300, "VEV_4500": 300,
@@ -24,8 +21,10 @@ LIMITS: Dict[str, int] = {
 _ALL_STRIKES = [4000, 4500, 5000, 5100, 5200, 5300, 5400, 5500, 6000, 6500]
 _SQRT2 = math.sqrt(2.0)
 
+
 def _ncdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / _SQRT2))
+
 
 def _bs(S: float, K: int, T: float, sig: float) -> float:
     if T <= 0 or S <= 0:
@@ -33,6 +32,7 @@ def _bs(S: float, K: int, T: float, sig: float) -> float:
     sq = sig * math.sqrt(T)
     d1 = (math.log(S / K) + 0.5 * sig * sig * T) / sq
     return S * _ncdf(d1) - K * _ncdf(d1 - sq)
+
 
 def _delta(S: float, K: int, T: float, sig: float) -> float:
     if T <= 0:
@@ -46,15 +46,12 @@ class Trader:
     def run(self, state: TradingState):
         td = json.loads(state.traderData) if state.traderData else {}
 
-        # ── Day boundary detection ─────────────────────────────────────────
         last_ts = td.get("last_ts", -1)
         day = td.get("day", 0)
-        ts  = state.timestamp
+        ts = state.timestamp
         if last_ts > 0 and ts < last_ts:
             day += 1
-            td.pop("pepper_init", None)
-            td.pop("osm_mid", None)
-        td["day"]     = day
+        td["day"] = day
         td["last_ts"] = ts
 
         global_ts = day * 1_000_000 + ts
@@ -74,11 +71,7 @@ class Trader:
             pos = state.position.get(product, 0)
             lim = LIMITS.get(product, 50)
 
-            if product == "INTARIAN_PEPPER_ROOT":
-                result[product] = self._pepper(od, pos, ts, td, lim)
-            elif product == "ASH_COATED_OSMIUM":
-                result[product] = self._osmium(od, pos, ts, td, lim)
-            elif product == "HYDROGEL_PACK":
+            if product == "HYDROGEL_PACK":
                 result[product] = self._hydrogel(od, pos, ts, lim)
             elif product == "VELVETFRUIT_EXTRACT":
                 result[product] = self._vfx(od, pos, S, opt_delta, lim)
@@ -90,7 +83,6 @@ class Trader:
 
         return result, 0, json.dumps(td)
 
-    # ── Utility ───────────────────────────────────────────────────────────
     @staticmethod
     def _mid(od) -> Optional[float]:
         if od is None:
@@ -101,171 +93,28 @@ class Trader:
             return (bb + ba) / 2.0
         return float(bb) if bb is not None else (float(ba) if ba is not None else None)
 
-    @staticmethod
-    def _safe_orders(product: str, res: float,
-                     buy_cap: int, sell_cap: int,
-                     market_bid: Optional[float],
-                     market_ask: Optional[float],
-                     levels: int = 4) -> List[Order]:
-        """
-        Multi-level passive quotes that NEVER cross the live market.
-        Bids stay strictly below market_ask; asks stay strictly above market_bid.
-        """
-        orders: List[Order] = []
-
-        if buy_cap > 0:
-            vpl = max(1, buy_cap // levels)
-            rem = buy_cap
-            for i in range(1, levels + 1):
-                if rem <= 0:
-                    break
-                v = min(vpl if i < levels else rem, rem)
-                p = int(res) - i
-                # Never cross the live ask
-                if market_ask is not None:
-                    p = min(p, int(market_ask) - 1)
-                if p >= 1:
-                    orders.append(Order(product, p, v))
-                    rem -= v
-
-        if sell_cap > 0:
-            vpl = max(1, sell_cap // levels)
-            rem = sell_cap
-            for i in range(1, levels + 1):
-                if rem <= 0:
-                    break
-                v = min(vpl if i < levels else rem, rem)
-                p = max(int(res) + i, int(res) + 1)
-                # Never cross the live bid
-                if market_bid is not None:
-                    p = max(p, int(market_bid) + 1)
-                orders.append(Order(product, p, -v))
-                rem -= v
-
-        return orders
-
-    # ── INTARIAN_PEPPER_ROOT ───────────────────────────────────────────────
-    def _pepper(self, od: OrderDepth, pos: int, ts: int,
-                td: dict, lim: int) -> List[Order]:
-        orders: List[Order] = []
-        mid = self._mid(od)
-        if mid is None:
-            return orders
-        if not td.get("pepper_init"):
-            td["pepper_base"] = mid - ts / 1000.0
-            td["pepper_init"] = True
-        fv = td["pepper_base"] + ts / 1000.0
-        buy_cap = lim - pos
-        if buy_cap <= 0:
-            return orders
-        for ask in sorted(od.sell_orders):
-            if buy_cap <= 0:
-                break
-            if ask <= fv + 10:
-                vol = min(buy_cap, -od.sell_orders[ask])
-                orders.append(Order("INTARIAN_PEPPER_ROOT", ask, vol))
-                buy_cap -= vol
-        if buy_cap > 0:
-            bb = max(od.buy_orders) if od.buy_orders else int(fv) - 5
-            orders.append(Order("INTARIAN_PEPPER_ROOT",
-                                min(bb + 1, int(fv) + 1), buy_cap))
-        return orders
-
-    # ── ASH_COATED_OSMIUM ─────────────────────────────────────────────────
-    def _osmium(self, od: OrderDepth, pos: int, ts: int,
-                td: dict, lim: int) -> List[Order]:
-        FAIR   = 10000
-        LEVELS = 4
-        orders: List[Order] = []
-        mid = self._mid(od)
-        if mid is None:
-            return orders
-
-        bb = max(od.buy_orders) if od.buy_orders else None
-        ba = min(od.sell_orders) if od.sell_orders else None
-
-        last_mid = td.get("osm_mid", float(FAIR))
-        ret = mid - last_mid
-        td["osm_mid"] = mid
-
-        bc = 1 if ret < -3 else 0
-        ac = 1 if ret >  3 else 0
-        rs = 1.0 if ret < -5 else (-1.0 if ret > 5 else 0.0)
-
-        if ts > 950000:
-            tighten = (ts - 950000) // 10000
-            if pos > 0:
-                ac += tighten
-            elif pos < 0:
-                bc += tighten
-
-        res      = FAIR - pos * (6.0 / lim) + rs
-        buy_cap  = lim - pos
-        sell_cap = lim + pos
-        if pos <= -60:
-            sell_cap = 0
-
-        if buy_cap > 0:
-            vpl = max(1, buy_cap // LEVELS)
-            rem = buy_cap
-            for i in range(1, LEVELS + 1):
-                if rem <= 0:
-                    break
-                v = min(vpl if i < LEVELS else rem, rem)
-                p = int(res) - i + bc
-                if ba is not None:
-                    p = min(p, int(ba) - 1)
-                if p >= 1:
-                    orders.append(Order("ASH_COATED_OSMIUM", p, v))
-                    rem -= v
-
-        if sell_cap > 0:
-            vpl = max(1, sell_cap // LEVELS)
-            rem = sell_cap
-            for i in range(1, LEVELS + 1):
-                if rem <= 0:
-                    break
-                v = min(vpl if i < LEVELS else rem, rem)
-                p = max(int(res) + i - ac, int(res) + 1)
-                if bb is not None:
-                    p = max(p, int(bb) + 1)
-                orders.append(Order("ASH_COATED_OSMIUM", p, -v))
-                rem -= v
-
-        return orders
-
     # ── HYDROGEL_PACK ─────────────────────────────────────────────────────
-    # Mean-reverts around 9990 (3-day mean=9990.8, min=9891, max=10079).
-    # THR=35 + full position sweep: 114,919 P&L on historical 3-day data.
-    # EOD window (ts>=950000) suppresses new signals and flattens to neutral.
+    # Four strictly separate modes — no cross-contamination:
+    #  1. EOD (ts≥950000): aggressive flatten ONLY, backstop at FAIR±500.
+    #  2. COVER: close position aggressively when price reverts to FAIR.
+    #  3. Signal (|dev|>THR): sweep only, NO passive quotes in wrong direction.
+    #  4. Quiet zone (|dev|≤THR): passive MM at mid±7 only.
     def _hydrogel(self, od: OrderDepth, pos: int, ts: int,
                   lim: int) -> List[Order]:
-        FAIR = 9990   # fixed historical mean
-        THR  = 35     # backtest optimum: fires at clear deviations only
-
-        mid = self._mid(od)
-        if mid is None:
-            return []
+        FAIR      = 10000
+        THR       = 30
+        COVER_THR = 0
+        MM_HALF   = 7
 
         bb = max(od.buy_orders) if od.buy_orders else None
         ba = min(od.sell_orders) if od.sell_orders else None
-
         buy_cap  = lim - pos
         sell_cap = lim + pos
         orders: List[Order] = []
 
+        # ── Mode 1: EOD flatten — MUST come before mid=None guard ──────────
         if ts >= 950000:
-            # EOD: flatten toward 0 — no new directional trades
-            if pos > 0 and bb is not None:
-                for bp in sorted(od.buy_orders.keys(), reverse=True):
-                    if sell_cap <= 0 or pos <= 0:
-                        break
-                    vol = min(sell_cap, od.buy_orders[bp], pos)
-                    if vol > 0:
-                        orders.append(Order("HYDROGEL_PACK", bp, -vol))
-                        sell_cap -= vol
-                        pos      -= vol
-            elif pos < 0 and ba is not None:
+            if pos < 0 and buy_cap > 0:
                 for ap in sorted(od.sell_orders.keys()):
                     if buy_cap <= 0 or pos >= 0:
                         break
@@ -274,43 +123,96 @@ class Trader:
                         orders.append(Order("HYDROGEL_PACK", ap, vol))
                         buy_cap -= vol
                         pos     += vol
-        else:
-            dev = mid - FAIR
-            # Mean-reversion signal: sweep all depth up to position limit
-            if dev > THR and sell_cap > 0 and pos > -lim:
+                if pos < 0 and buy_cap > 0:
+                    orders.append(Order("HYDROGEL_PACK",
+                                        FAIR + 500, min(-pos, buy_cap)))
+            elif pos > 0 and sell_cap > 0:
                 for bp in sorted(od.buy_orders.keys(), reverse=True):
-                    if sell_cap <= 0:
+                    if sell_cap <= 0 or pos <= 0:
                         break
-                    vol = min(sell_cap, od.buy_orders[bp])
+                    vol = min(sell_cap, od.buy_orders[bp], pos)
                     if vol > 0:
                         orders.append(Order("HYDROGEL_PACK", bp, -vol))
                         sell_cap -= vol
-            elif dev < -THR and buy_cap > 0 and pos < lim:
-                for ap in sorted(od.sell_orders.keys()):
-                    if buy_cap <= 0:
-                        break
-                    vol = min(buy_cap, -od.sell_orders[ap])
-                    if vol > 0:
-                        orders.append(Order("HYDROGEL_PACK", ap, vol))
-                        buy_cap -= vol
+                        pos      -= vol
+                if pos > 0 and sell_cap > 0:
+                    orders.append(Order("HYDROGEL_PACK",
+                                        max(1, FAIR - 500), -min(pos, sell_cap)))
+            return orders
 
-        # Passive MM: inventory-skewed reservation around fixed FAIR
-        res = FAIR - pos * (12.0 / lim)
-        orders += self._safe_orders(
-            "HYDROGEL_PACK", res, buy_cap, sell_cap, bb, ba, levels=4)
+        mid = (bb + ba) / 2.0 if (bb is not None and ba is not None) \
+              else (float(bb) if bb is not None else
+                   (float(ba) if ba is not None else None))
+        if mid is None:
+            return []
+
+        dev = mid - FAIR
+
+        # ── Mode 2: COVER — take profit when price reverts ─────────────────
+        if pos < 0 and dev <= COVER_THR:
+            # We're short and price is back at/below fair → close the short
+            for ap in sorted(od.sell_orders.keys()):
+                if buy_cap <= 0 or pos >= 0:
+                    break
+                vol = min(buy_cap, -od.sell_orders[ap], -pos)
+                if vol > 0:
+                    orders.append(Order("HYDROGEL_PACK", ap, vol))
+                    buy_cap -= vol
+                    pos     += vol
+            return orders
+
+        elif pos > 0 and dev >= -COVER_THR:
+            # We're long and price is back at/above fair → close the long
+            for bp in sorted(od.buy_orders.keys(), reverse=True):
+                if sell_cap <= 0 or pos <= 0:
+                    break
+                vol = min(sell_cap, od.buy_orders[bp], pos)
+                if vol > 0:
+                    orders.append(Order("HYDROGEL_PACK", bp, -vol))
+                    sell_cap -= vol
+                    pos      -= vol
+            return orders
+
+        # ── Mode 3: Signal — sweep aggressively, NO passive quotes ─────────
+        elif dev > THR and sell_cap > 0:
+            for bp in sorted(od.buy_orders.keys(), reverse=True):
+                if sell_cap <= 0:
+                    break
+                vol = min(sell_cap, od.buy_orders[bp])
+                if vol > 0:
+                    orders.append(Order("HYDROGEL_PACK", bp, -vol))
+                    sell_cap -= vol
+
+        elif dev < -THR and buy_cap > 0:
+            for ap in sorted(od.sell_orders.keys()):
+                if buy_cap <= 0:
+                    break
+                vol = min(buy_cap, -od.sell_orders[ap])
+                if vol > 0:
+                    orders.append(Order("HYDROGEL_PACK", ap, vol))
+                    buy_cap -= vol
+
+        # ── Mode 4: Quiet zone — passive MM inside Mark 14's mid±8 ─────────
+        else:
+            our_bid = int(mid) - MM_HALF
+            our_ask = int(mid) + MM_HALF
+            if buy_cap > 0 and our_bid >= 1:
+                orders.append(Order("HYDROGEL_PACK", our_bid, buy_cap))
+            if sell_cap > 0:
+                orders.append(Order("HYDROGEL_PACK", our_ask, -sell_cap))
+
         return orders
 
     # ── VELVETFRUIT_EXTRACT ───────────────────────────────────────────────
+    # Mark 55 pays mid±2.5 (dumb taker). Post at bb+1/ba-1 to intercept.
     def _vfx(self, od: OrderDepth, pos: int, S: float,
               opt_delta: float, lim: int) -> List[Order]:
-        LEVELS = 3
         if S is None:
             return []
 
         bb = max(od.buy_orders) if od.buy_orders else None
         ba = min(od.sell_orders) if od.sell_orders else None
 
-        # Delta-neutral target
         tgt = max(-lim, min(lim, round(-opt_delta)))
         err = pos - tgt
 
@@ -318,9 +220,9 @@ class Trader:
         buy_cap  = lim - pos
         sell_cap = lim + pos
 
-        # Aggressive sweep toward hedge target when far off
+        # Aggressive sweep toward delta-neutral when badly off
         if abs(err) > 15:
-            if err > 0:  # too long vs target → sell VFX
+            if err > 0:
                 for bid_price in sorted(od.buy_orders.keys(), reverse=True):
                     if sell_cap <= 0 or err <= 5:
                         break
@@ -329,7 +231,7 @@ class Trader:
                         orders.append(Order("VELVETFRUIT_EXTRACT", bid_price, -vol))
                         sell_cap -= vol
                         err      -= vol
-            else:        # too short vs target → buy VFX
+            else:
                 for ask_price in sorted(od.sell_orders.keys()):
                     if buy_cap <= 0 or err >= -5:
                         break
@@ -339,17 +241,30 @@ class Trader:
                         buy_cap -= vol
                         err     += vol
 
-        # Passive quotes skewed toward hedge target
-        res = S - err * (5.0 / lim)
-        orders += self._safe_orders(
-            "VELVETFRUIT_EXTRACT", res, buy_cap, sell_cap, bb, ba, LEVELS)
+        # Passive MM at bb+1/ba-1 to intercept Mark 55 (~6551 units/3 days)
+        if bb is not None and ba is not None and ba > bb + 2:
+            skew = max(-1, min(1, err // 30))
+            inner_bid = bb + 1 + max(0, skew)
+            inner_ask = ba - 1 + min(0, skew)
+            if inner_bid < inner_ask:
+                if buy_cap > 0 and inner_bid >= 1:
+                    orders.append(Order("VELVETFRUIT_EXTRACT",
+                                        inner_bid, min(buy_cap, 30)))
+                if sell_cap > 0:
+                    orders.append(Order("VELVETFRUIT_EXTRACT",
+                                        inner_ask, -min(sell_cap, 30)))
+
         return orders
 
     # ── VEV Options ───────────────────────────────────────────────────────
+    # PASSIVE-ONLY market making. Removed all aggressive takes: they caused
+    # us to buy "cheap" options at T=7 where BS overprices relative to market.
+    # The crossing guard (safe_bid/safe_ask) prevents any order that would
+    # cross the current NBBO — we only fill when a taker hits our resting quote.
+    # Size capped at 2 per trade; inv_cap limits total position.
     def _vev(self, product: str, K: int, od: OrderDepth, pos: int,
              S: float, T: float, lim: int) -> List[Order]:
-        # Skip deep OTM (worthless) and deep ITM (tiny theta, high delta risk)
-        if K >= 6000 or K <= 4500:
+        if K >= 6000:
             return []
 
         fair = _bs(S, K, T, SIGMA)
@@ -362,47 +277,26 @@ class Trader:
         bid_p = max(1, round(fair) - half)
         ask_p = round(fair) + half
 
-        # Position size: more contracts on low-delta OTM (less delta risk per unit)
-        size = max(1, min(8, int(7 * (1.0 - dlt) + 0.5)))
+        size = 2   # small size: limit delta accumulation
 
         buy_cap  = lim - pos
         sell_cap = lim + pos
 
-        # Delta-weighted inventory cap: total delta across all strikes ≤ ~192 (VFX limit=200)
-        # formula: max delta per strike = min(0.25*lim*dlt, 50) → sum over 6 strikes ≤ 192
-        inv_cap = min(0.25, 50.0 / (dlt * lim))
+        inv_cap = min(0.20, 40.0 / max(dlt * lim, 1.0))
         inv_f   = pos / lim if lim > 0 else 0.0
 
         orders: List[Order] = []
 
-        # Aggressive take: cross market if clearly mispriced (tighter: 4% threshold)
-        thresh = max(1, round(fair * 0.04))
-
         bb = max(od.buy_orders) if od.buy_orders else None
         ba = min(od.sell_orders) if od.sell_orders else None
 
-        if ba is not None and buy_cap > 0 and inv_f < inv_cap:
-            if ba < fair - thresh:
-                vol = min(size, buy_cap, -od.sell_orders[ba])
-                if vol > 0:
-                    orders.append(Order(product, ba, vol))
-                    buy_cap -= vol
-                    inv_f    = (pos + vol) / lim
-
-        if bb is not None and sell_cap > 0 and inv_f > -inv_cap:
-            if bb > fair + thresh:
-                vol = min(size, sell_cap, od.buy_orders[bb])
-                if vol > 0:
-                    orders.append(Order(product, bb, -vol))
-                    sell_cap -= vol
-                    inv_f    = (pos - vol) / lim
-
-        # Passive quotes with crossing guard: low σ can produce an ask_p
-        # below market bid (or bid_p above market ask) → force inside spread.
+        # Passive bid: never above live ask (crossing guard)
         if buy_cap > 0 and inv_f < inv_cap:
             safe_bid = min(bid_p, (ba - 1) if ba is not None else bid_p)
             if safe_bid >= 1:
                 orders.append(Order(product, safe_bid, min(size, buy_cap)))
+
+        # Passive ask: never below live bid (crossing guard)
         if sell_cap > 0 and inv_f > -inv_cap:
             safe_ask = max(ask_p, (bb + 1) if bb is not None else ask_p)
             orders.append(Order(product, safe_ask, -min(size, sell_cap)))
